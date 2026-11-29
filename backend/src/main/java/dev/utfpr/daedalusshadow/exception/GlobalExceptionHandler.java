@@ -70,6 +70,36 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(error);
     }
 
+    @ExceptionHandler(LevelNotFoundException.class)
+    public ResponseEntity<StandardError> handleLevelNotFoundException(
+            LevelNotFoundException ex,
+            HttpServletRequest request
+    ) {
+        StandardError error = new StandardError(
+                Instant.now(),
+                HttpStatus.NOT_FOUND.value(),
+                "LEVEL_NOT_FOUND",
+                ex.getMessage(),
+                request.getRequestURI()
+        );
+        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(error);
+    }
+
+    @ExceptionHandler(LevelAlreadyExistsException.class)
+    public ResponseEntity<StandardError> handleLevelAlreadyExistsException(
+            LevelAlreadyExistsException ex,
+            HttpServletRequest request
+    ) {
+        StandardError error = new StandardError(
+                Instant.now(),
+                HttpStatus.CONFLICT.value(),
+                "LEVEL_ALREADY_EXISTS",
+                ex.getMessage(),
+                request.getRequestURI()
+        );
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(error);
+    }
+
     @ExceptionHandler(EmailAlreadyInUseException.class)
     public ResponseEntity<StandardError>  handleEmailAlreadyInUseException(
             EmailAlreadyInUseException ex,
