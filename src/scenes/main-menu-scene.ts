@@ -102,6 +102,7 @@ export class MainMenuScene extends Phaser.Scene {
               <span class="auth-divider-icon">&#9671;</span>
               <span class="auth-divider-line"></span>
             </div>
+            <p id="menu-greeting" class="menu-greeting"></p>
           </div>
 
           <div class="menu-actions">
@@ -330,6 +331,12 @@ export class MainMenuScene extends Phaser.Scene {
     const sfxCheckbox = this.domElement.getChildByID("setting-sfx") as HTMLInputElement;
     const lightingCheckbox = this.domElement.getChildByID("setting-lighting") as HTMLInputElement;
     const fullscreenBtn = this.domElement.getChildByID("btn-toggle-fullscreen") as HTMLButtonElement;
+    const greeting = this.domElement.getChildByID("menu-greeting") as HTMLParagraphElement;
+
+    const username = authService.getCurrentUser()?.username;
+    if (greeting && username) {
+      greeting.textContent = `Bem-vindo, ${username}`;
+    }
 
     if (continueBtn) {
       continueBtn.addEventListener("click", () => {

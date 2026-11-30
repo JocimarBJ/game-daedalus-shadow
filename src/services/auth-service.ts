@@ -1,168 +1,185 @@
+import { API_URL, ApiError, apiClient, tokenStore } from "./api-client";
+
 export interface User {
   id: string;
   username: string;
   email: string;
-  createdAt: string;
-  isVerified?: boolean;
 }
 
 export interface AuthResponse {
   success: boolean;
   user?: User;
   error?: string;
+  code?: string;
 }
 
-const USERS_STORAGE_KEY = "daedalus_users";
-const SESSION_STORAGE_KEY = "daedalus_session";
+interface TokenPair {
+  accessToken: string;
+  refreshToken: string;
+}
 
-interface StoredUser extends User {
-  passwordHash: string;
-  verificationCode?: string;
+interface RegisterResponse {
+  id: string;
+  username: string;
+  email: string;
+}
+
+interface JwtPayload {
+  id?: unknown;
+  sub?: unknown;
+}
+
+const USERNAME_CACHE_KEY = "daedalus_username_by_email";
+const LEGACY_STORAGE_KEYS = ["daedalus_users", "daedalus_session"];
+
+const GENERIC_ERROR_MESSAGE = "Algo deu errado. Tente novamente.";
+
+const ERROR_MESSAGES: Record<string, string> = {
+  INVALID_CREDENTIALS: "E-mail ou senha incorretos.",
+  ACCOUNT_DISABLED:
+    "Confirme seu e-mail antes de entrar. Verifique sua caixa de entrada.",
+  EMAIL_ALREADY_IN_USE: "Este e-mail já está cadastrado.",
+  TOKEN_INVALID: "Link de verificação inválido.",
+  TOKEN_EXPIRED: "Link de verificação expirado. Solicite um novo.",
+  EMAIL_ALREADY_VERIFIED: "Este e-mail já foi verificado.",
+};
+
+const USERNAME_MIN_LENGTH = 3;
+const USERNAME_MAX_LENGTH = 120;
+const PASSWORD_MIN_LENGTH = 8;
+const PASSWORD_MAX_LENGTH = 100;
+
+function decodeJwtPayload(token: string): JwtPayload | null {
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    return null;
+  }
+  try {
+    let base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    while (base64.length % 4 !== 0) {
+      base64 += "=";
+    }
+    const binary = atob(base64);
+    let encoded = "";
+    for (let i = 0; i < binary.length; i++) {
+      encoded += "%" + ("00" + binary.charCodeAt(i).toString(16)).slice(-2);
+    }
+    const parsed: unknown = JSON.parse(decodeURIComponent(encoded));
+    if (!parsed || typeof parsed !== "object") {
+      return null;
+    }
+    return parsed as JwtPayload;
+  } catch {
+    return null;
+  }
 }
 
 class AuthService {
-  private users: StoredUser[] = [];
-  private currentUser: User | null = null;
-
   constructor() {
-    this.loadUsers();
-    this.loadSession();
+    this.removeLegacyStorage();
   }
 
-  private loadUsers(): void {
+  private removeLegacyStorage(): void {
     try {
-      const stored = localStorage.getItem(USERS_STORAGE_KEY);
-      if (stored) {
-        this.users = JSON.parse(stored);
-      } else {
-        this.users = [
-          {
-            id: "user-1",
-            username: "Cavaleiro",
-            email: "jogador@daedalus.com",
-            passwordHash: "123456",
-            createdAt: new Date().toISOString(),
-            isVerified: true,
-            verificationCode: "123456",
-          },
-        ];
-        localStorage.setItem(
-          USERS_STORAGE_KEY,
-          JSON.stringify(this.users)
-        );
-      }
+      LEGACY_STORAGE_KEYS.forEach((key) => localStorage.removeItem(key));
     } catch {
-      this.users = [];
+      return;
     }
   }
 
-  private loadSession(): void {
+  private readUsernameCache(): Record<string, string> {
     try {
-      const session = localStorage.getItem(SESSION_STORAGE_KEY);
-      if (session) {
-        this.currentUser = JSON.parse(session);
+      const stored = localStorage.getItem(USERNAME_CACHE_KEY);
+      if (!stored) {
+        return {};
       }
+      const parsed: unknown = JSON.parse(stored);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, string>;
+      }
+      return {};
     } catch {
-      this.currentUser = null;
+      return {};
     }
+  }
+
+  private cacheUsername(email: string, username: string): void {
+    try {
+      const cache = this.readUsernameCache();
+      cache[email.toLowerCase()] = username;
+      localStorage.setItem(USERNAME_CACHE_KEY, JSON.stringify(cache));
+    } catch {
+      return;
+    }
+  }
+
+  private resolveUsername(email: string): string {
+    const cached = this.readUsernameCache()[email.toLowerCase()];
+    if (typeof cached === "string" && cached) {
+      return cached;
+    }
+    const localPart = email.split("@")[0];
+    return localPart || email;
+  }
+
+  private failure(error: unknown): AuthResponse {
+    if (error instanceof ApiError) {
+      if (error.code === "NETWORK_ERROR" || error.code === "VALIDATION_ERROR") {
+        return { success: false, error: error.message, code: error.code };
+      }
+      return {
+        success: false,
+        error: ERROR_MESSAGES[error.code] || error.message || GENERIC_ERROR_MESSAGE,
+        code: error.code,
+      };
+    }
+    return { success: false, error: GENERIC_ERROR_MESSAGE };
+  }
+
+  private validatePassword(password: string): string | null {
+    if (
+      password.length < PASSWORD_MIN_LENGTH ||
+      password.length > PASSWORD_MAX_LENGTH
+    ) {
+      return (
+        "A senha deve ter entre " +
+        PASSWORD_MIN_LENGTH +
+        " e " +
+        PASSWORD_MAX_LENGTH +
+        " caracteres."
+      );
+    }
+    if (
+      !/[a-z]/.test(password) ||
+      !/[A-Z]/.test(password) ||
+      !/[0-9]/.test(password)
+    ) {
+      return "A senha deve conter ao menos uma letra minúscula, uma maiúscula e um número.";
+    }
+    return null;
+  }
+
+  private completeLogin(tokens: TokenPair): AuthResponse {
+    tokenStore.setTokens(tokens.accessToken, tokens.refreshToken);
+    const user = this.getCurrentUser();
+    if (!user) {
+      tokenStore.clear();
+      return { success: false, error: GENERIC_ERROR_MESSAGE };
+    }
+    return { success: true, user };
   }
 
   public async login(email: string, password: string): Promise<AuthResponse> {
-    await new Promise((resolve) => setTimeout(resolve, 300));
-
-    const trimmedEmail = email.trim().toLowerCase();
-    const foundUser = this.users.find(
-      (user) =>
-        user.email.toLowerCase() === trimmedEmail &&
-        user.passwordHash === password
-    );
-
-    if (!foundUser) {
-      return {
-        success: false,
-        error: "E-mail ou senha incorretos.",
-      };
+    try {
+      const tokens = await apiClient.post<TokenPair>(
+        "/auth/login",
+        { email: email.trim(), password },
+        { auth: false }
+      );
+      return this.completeLogin(tokens);
+    } catch (error) {
+      return this.failure(error);
     }
-
-    const { passwordHash, verificationCode, ...safeUser } = foundUser;
-    this.currentUser = safeUser;
-    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(safeUser));
-
-    return {
-      success: true,
-      user: safeUser,
-    };
-  }
-
-  public async checkGoogleAccount(): Promise<{ isNewUser: boolean; defaultUsername: string; email: string }> {
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    const googleEmail = "explorador@gmail.com";
-    const existing = this.users.find(
-      (user) => user.email.toLowerCase() === googleEmail.toLowerCase()
-    );
-    if (existing) {
-      return { isNewUser: false, defaultUsername: existing.username, email: googleEmail };
-    }
-    return { isNewUser: true, defaultUsername: "Explorador", email: googleEmail };
-  }
-
-  public async loginWithGoogle(customUsername?: string): Promise<AuthResponse> {
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    const googleEmail = "explorador@gmail.com";
-    const existing = this.users.find(
-      (user) => user.email.toLowerCase() === googleEmail.toLowerCase()
-    );
-
-    if (existing) {
-      const { passwordHash, verificationCode, ...safeUser } = existing;
-      this.currentUser = safeUser;
-      localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(safeUser));
-      return {
-        success: true,
-        user: safeUser,
-      };
-    }
-
-    const trimmedUsername = (customUsername || "").trim();
-    if (!trimmedUsername) {
-      return { success: false, error: "Nome de usuário é obrigatório." };
-    }
-
-    if (trimmedUsername.length < 3) {
-      return { success: false, error: "O nome de usuário deve ter no mínimo 3 caracteres." };
-    }
-
-    if (trimmedUsername.length > 20) {
-      return { success: false, error: "O nome de usuário deve ter no máximo 20 caracteres." };
-    }
-
-    const usernameExists = this.users.some(
-      (user) => user.username.toLowerCase() === trimmedUsername.toLowerCase()
-    );
-    if (usernameExists) {
-      return { success: false, error: "Este nome de usuário já está em uso." };
-    }
-
-    const newUser: StoredUser = {
-      id: "google-" + Date.now(),
-      username: trimmedUsername,
-      email: googleEmail,
-      passwordHash: "google-oauth",
-      createdAt: new Date().toISOString(),
-      isVerified: true,
-    };
-
-    this.users.push(newUser);
-    localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(this.users));
-
-    const { passwordHash, verificationCode, ...safeUser } = newUser;
-    this.currentUser = safeUser;
-    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(safeUser));
-
-    return {
-      success: true,
-      user: safeUser,
-    };
   }
 
   public async register(
@@ -170,120 +187,138 @@ class AuthService {
     email: string,
     password: string
   ): Promise<AuthResponse> {
-    await new Promise((resolve) => setTimeout(resolve, 300));
-
     const trimmedUsername = username.trim();
-    const trimmedEmail = email.trim().toLowerCase();
+    const trimmedEmail = email.trim();
 
     if (!trimmedUsername) {
-      return { success: false, error: "Nome de usuário é obrigatório." };
+      return {
+        success: false,
+        error: "Nome de usuário é obrigatório.",
+        code: "VALIDATION_ERROR",
+      };
+    }
+
+    if (
+      trimmedUsername.length < USERNAME_MIN_LENGTH ||
+      trimmedUsername.length > USERNAME_MAX_LENGTH
+    ) {
+      return {
+        success: false,
+        error:
+          "O nome de usuário deve ter entre " +
+          USERNAME_MIN_LENGTH +
+          " e " +
+          USERNAME_MAX_LENGTH +
+          " caracteres.",
+        code: "VALIDATION_ERROR",
+      };
     }
 
     if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-      return { success: false, error: "Informe um e-mail válido." };
-    }
-
-    if (!password || password.length < 6) {
       return {
         success: false,
-        error: "A senha deve conter no mínimo 6 caracteres.",
+        error: "Informe um e-mail válido.",
+        code: "VALIDATION_ERROR",
       };
     }
 
-    const emailExists = this.users.some(
-      (user) => user.email.toLowerCase() === trimmedEmail
-    );
-    if (emailExists) {
-      return { success: false, error: "Este e-mail já está cadastrado." };
+    const passwordError = this.validatePassword(password);
+    if (passwordError) {
+      return { success: false, error: passwordError, code: "VALIDATION_ERROR" };
     }
 
-    const usernameExists = this.users.some(
-      (user) =>
-        user.username.toLowerCase() === trimmedUsername.toLowerCase()
-    );
-    if (usernameExists) {
+    try {
+      const created = await apiClient.post<RegisterResponse>(
+        "/auth/register",
+        { username: trimmedUsername, email: trimmedEmail, password },
+        { auth: false }
+      );
+      const createdEmail = created.email || trimmedEmail;
+      const createdUsername = created.username || trimmedUsername;
+      this.cacheUsername(createdEmail, createdUsername);
       return {
-        success: false,
-        error: "Este nome de usuário já está em uso.",
+        success: true,
+        user: {
+          id: created.id,
+          username: createdUsername,
+          email: createdEmail,
+        },
       };
+    } catch (error) {
+      return this.failure(error);
     }
-
-    const newUser: StoredUser = {
-      id: "user-" + Date.now(),
-      username: trimmedUsername,
-      email: trimmedEmail,
-      passwordHash: password,
-      createdAt: new Date().toISOString(),
-      isVerified: false,
-      verificationCode: "123456",
-    };
-
-    this.users.push(newUser);
-    localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(this.users));
-
-    const { passwordHash, verificationCode, ...safeUser } = newUser;
-    this.currentUser = safeUser;
-    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(safeUser));
-
-    return {
-      success: true,
-      user: safeUser,
-    };
   }
 
-  public async verifyEmail(code: string): Promise<AuthResponse> {
-    await new Promise((resolve) => setTimeout(resolve, 300));
-
-    if (!this.currentUser) {
-      return { success: false, error: "Nenhuma sessão ativa." };
+  public async verifyEmail(token: string): Promise<AuthResponse> {
+    try {
+      await apiClient.post<unknown>(
+        "/auth/verify-email?token=" + encodeURIComponent(token),
+        undefined,
+        { auth: false }
+      );
+      return { success: true };
+    } catch (error) {
+      return this.failure(error);
     }
-
-    const userIndex = this.users.findIndex(
-      (u) => u.id === this.currentUser?.id
-    );
-
-    if (userIndex === -1) {
-      return { success: false, error: "Usuário não encontrado." };
-    }
-
-    const storedUser = this.users[userIndex];
-    if (code.trim() !== "123456" && code.trim() !== storedUser.verificationCode) {
-      return { success: false, error: "Código incorreto. Use 123456 para o teste." };
-    }
-
-    storedUser.isVerified = true;
-    this.users[userIndex] = storedUser;
-    localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(this.users));
-
-    const { passwordHash, verificationCode, ...safeUser } = storedUser;
-    this.currentUser = safeUser;
-    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(safeUser));
-
-    return {
-      success: true,
-      user: safeUser,
-    };
   }
 
-  public async resendVerificationCode(): Promise<boolean> {
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    return true;
+  public async resendVerificationEmail(email: string): Promise<AuthResponse> {
+    try {
+      await apiClient.post<unknown>(
+        "/auth/resend-verification-email?email=" +
+          encodeURIComponent(email.trim()),
+        undefined,
+        { auth: false }
+      );
+      return { success: true };
+    } catch (error) {
+      return this.failure(error);
+    }
+  }
+
+  public startGoogleLogin(): void {
+    window.location.assign(API_URL + "/oauth2/authorization/google");
+  }
+
+  public async exchangeOAuthCode(code: string): Promise<AuthResponse> {
+    try {
+      const tokens = await apiClient.post<TokenPair>(
+        "/auth/oauth2/exchange?code=" + encodeURIComponent(code),
+        undefined,
+        { auth: false }
+      );
+      return this.completeLogin(tokens);
+    } catch (error) {
+      return this.failure(error);
+    }
   }
 
   public getCurrentUser(): User | null {
-    return this.currentUser;
-  }
-
-  public logout(): void {
-    this.currentUser = null;
-    localStorage.removeItem(SESSION_STORAGE_KEY);
+    const accessToken = tokenStore.getAccessToken();
+    if (!accessToken) {
+      return null;
+    }
+    const payload = decodeJwtPayload(accessToken);
+    if (
+      !payload ||
+      typeof payload.id !== "string" ||
+      typeof payload.sub !== "string"
+    ) {
+      return null;
+    }
+    return {
+      id: payload.id,
+      username: this.resolveUsername(payload.sub),
+      email: payload.sub,
+    };
   }
 
   public isAuthenticated(): boolean {
-    if (!this.currentUser) {
-      this.loadSession();
-    }
-    return this.currentUser !== null;
+    return tokenStore.getRefreshToken() !== null && this.getCurrentUser() !== null;
+  }
+
+  public logout(): void {
+    tokenStore.clear();
   }
 }
 

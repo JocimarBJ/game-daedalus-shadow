@@ -39,7 +39,8 @@ export default {
             'typeof PLUGIN_CAMERA3D': JSON.stringify(false),
             'typeof PLUGIN_FBINSTANT': JSON.stringify(false),
             'typeof FEATURE_SOUND': JSON.stringify(true),
-            '__GOD_MODE__': JSON.stringify(godMode)
+            '__GOD_MODE__': JSON.stringify(godMode),
+            '__API_URL__': JSON.stringify(process.env.API_URL || 'http://localhost:8080')
         }),
 
         //  Parse our .ts source files
@@ -68,6 +69,7 @@ export default {
         serve({
             open: true,
             contentBase: 'dist',
+            historyApiFallback: true,
             host: 'localhost',
             port: 9090,
             headers: {
