@@ -11,7 +11,12 @@ import { StageSelectScene } from "./scenes/stage-select-scene";
 import { PauseScene } from "./scenes/pause-scene";
 import { VictoryScene } from "./scenes/victory-scene";
 import { IntroScene } from "./scenes/intro-scene";
-import { authService } from "./services/auth-service";
+import {
+  cleanStartupUrl,
+  getStartupRoute,
+  StartupRoute,
+} from "./services/startup-route";
+import { levelService } from "./services/level-service";
 
 const enableDynamicLighting = true;
 const godMode = String("__GOD_MODE__") === "true";
@@ -31,7 +36,11 @@ export default class Demo extends Phaser.Scene {
   pauseKey?: Phaser.Input.Keyboard.Key;
   startTime: number = 0;
   stageId: number = 1;
+  levelId?: string;
   resumeProgress = true;
+  private requestedStageId?: number;
+  private mapReady = false;
+  private finished = false;
 
   private resizeCameraToCoverWorld(gameSize: Phaser.Structs.Size): void {
     const bounds = this.cameras.main.getBounds();
@@ -52,8 +61,30 @@ export default class Demo extends Phaser.Scene {
   }
 
   init(data: { stageId?: number; resume?: boolean }) {
+    this.requestedStageId = data?.stageId;
     this.stageId = data?.stageId || 1;
+    this.levelId = undefined;
     this.resumeProgress = data?.resume ?? true;
+    this.mapReady = false;
+    this.finished = false;
+  }
+
+  private async loadLevel(): Promise<{
+    seed: string | number;
+    width: number;
+    height: number;
+  }> {
+    try {
+      if (!this.requestedStageId && this.resumeProgress) {
+        this.stageId = await levelService.firstUnfinishedStage();
+      }
+      const level = await levelService.getOrCreate(this.stageId);
+      this.levelId = level.id;
+      return { seed: level.seed, width: level.width, height: level.height };
+    } catch {
+      this.levelId = undefined;
+      return { seed: Date.now(), width: 43, height: 29 };
+    }
   }
 
   preload() {
@@ -65,7 +96,6 @@ export default class Demo extends Phaser.Scene {
   }
 
   async create() {
-    this.startTime = Date.now();
     this.escKey = this.input.keyboard?.addKey(
       Phaser.Input.Keyboard.KeyCodes.ESC
     );
@@ -73,9 +103,12 @@ export default class Demo extends Phaser.Scene {
       Phaser.Input.Keyboard.KeyCodes.P
     );
 
-    const mapWidth = 43;
-    const mapHeight = 29;
-    const generatedMap = new MapGenerator(Date.now()).generate(mapWidth, mapHeight);
+    const level = await this.loadLevel();
+    this.startTime = Date.now();
+
+    const mapWidth = level.width;
+    const mapHeight = level.height;
+    const generatedMap = new MapGenerator(level.seed).generate(mapWidth, mapHeight);
     const { floor, grass, walls, widthInPixels, heightInPixels } =
       createMapLayers(this, generatedMap);
     this.walls = walls;
@@ -170,10 +203,15 @@ export default class Demo extends Phaser.Scene {
     }
     this.physics.add.collider(this.player, this.exitPortalStatic);
     this.physics.add.overlap(this.player, this.exitZone, () => {
+      if (this.finished) {
+        return;
+      }
+      this.finished = true;
       const elapsedSecs = Math.floor((Date.now() - this.startTime) / 1000);
       this.scene.start("VictoryScene", {
         timeElapsed: elapsedSecs,
         stageId: this.stageId,
+        levelId: this.levelId,
       });
     });
     this.physics.add.collider(this.player, this.gate);
@@ -199,9 +237,14 @@ export default class Demo extends Phaser.Scene {
         1.7
       );
     }
+    this.mapReady = true;
   }
 
   update() {
+    if (!this.mapReady) {
+      return;
+    }
+
     if (
       (this.escKey && Phaser.Input.Keyboard.JustDown(this.escKey)) ||
       (this.pauseKey && Phaser.Input.Keyboard.JustDown(this.pauseKey))
@@ -219,7 +262,7 @@ export default class Demo extends Phaser.Scene {
   }
 }
 
-const sceneMap: Record<string, any> = {
+const sceneMap: Record<string, Phaser.Types.Scenes.SceneType> = {
   intro: IntroScene,
   login: LoginScene,
   register: RegisterScene,
@@ -233,26 +276,16 @@ const sceneMap: Record<string, any> = {
 
 const urlParam = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("scene") : null;
 
-if (typeof window !== "undefined" && urlParam === "login") {
-  authService.logout();
-}
+const startupRoute = getStartupRoute();
 
-if (typeof window !== "undefined" && urlParam && urlParam !== "login" && urlParam !== "register") {
-  if (!localStorage.getItem("daedalus_session")) {
-    localStorage.setItem(
-      "daedalus_session",
-      JSON.stringify({
-        id: "user-1",
-        username: "Teseu",
-        email: "teseu@labirinto.com",
-        createdAt: "2026-09-27T00:00:00.000Z",
-        isVerified: true,
-      })
-    );
-  }
-}
+const startupScenes: Record<StartupRoute["scene"], Phaser.Types.Scenes.SceneType> = {
+  LoginScene,
+  EmailVerificationScene,
+};
 
-const selectedInitialScene = urlParam && sceneMap[urlParam] ? sceneMap[urlParam] : IntroScene;
+const startupScene = startupRoute ? startupScenes[startupRoute.scene] : null;
+
+const selectedInitialScene = startupScene ? startupScene : urlParam && sceneMap[urlParam] ? sceneMap[urlParam] : IntroScene;
 
 const allScenes = [
   IntroScene,
@@ -299,6 +332,8 @@ const config: Phaser.Types.Core.GameConfig = {
 };
 
 const game = new Phaser.Game(config);
+
+cleanStartupUrl();
 
 const resizeGameToViewport = (): void => {
   if (!game.canvas) {

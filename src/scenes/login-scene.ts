@@ -1,16 +1,27 @@
 import * as Phaser from "phaser";
 import { centerDomOnResize } from "./scene-layout";
 import { authService } from "../services/auth-service";
+import { consumeStartupData } from "../services/startup-route";
+
+interface LoginData {
+  oauthCode?: string;
+}
 
 export class LoginScene extends Phaser.Scene {
   private domElement?: Phaser.GameObjects.DOMElement;
+  private oauthCode = "";
 
   constructor() {
     super("LoginScene");
   }
 
+  public init(data?: LoginData): void {
+    const startupData = data?.oauthCode ? null : consumeStartupData("LoginScene");
+    this.oauthCode = data?.oauthCode || startupData?.oauthCode || "";
+  }
+
   public create(): void {
-    if (authService.isAuthenticated()) {
+    if (!this.oauthCode && authService.isAuthenticated()) {
       this.scene.start("MainMenuScene");
       return;
     }
@@ -65,6 +76,7 @@ export class LoginScene extends Phaser.Scene {
         </div>
 
         <form id="login-form" class="auth-form">
+          <div id="login-status" class="form-success-alert"></div>
           <div id="login-error" class="form-error-alert"></div>
 
           <div class="form-group">
@@ -94,6 +106,12 @@ export class LoginScene extends Phaser.Scene {
           <button type="submit" id="btn-login-submit" class="form-button">
             Entrar
           </button>
+
+          <div id="login-resend" class="verification-actions" style="display: none;">
+            <button type="button" id="btn-login-resend" class="btn-text-action">
+              Reenviar e-mail de confirmação
+            </button>
+          </div>
         </form>
 
         <div class="auth-separator">
@@ -116,38 +134,6 @@ export class LoginScene extends Phaser.Scene {
           <span>Ainda não possui acesso?</span>
           <a id="link-to-register" class="auth-link">Criar Conta</a>
         </div>
-
-        <div id="google-username-modal" class="auth-modal-overlay">
-          <div class="auth-modal-card">
-            <div class="auth-header" style="margin-bottom: 14px;">
-              <h2 class="auth-title" style="font-size: 20px;">Nome de Explorador</h2>
-              <p class="auth-subtitle">Defina sua alcunha no labirinto</p>
-              <div class="auth-divider" style="margin: 10px 0 16px 0;">
-                <span class="auth-divider-line"></span>
-                <span class="auth-divider-icon">&#9671;</span>
-                <span class="auth-divider-line"></span>
-              </div>
-            </div>
-
-            <div id="google-modal-error" class="form-error-alert"></div>
-
-            <div class="form-group" style="margin-bottom: 20px;">
-              <label class="form-label" for="google-username-input">Nome de Usuário</label>
-              <input 
-                type="text" 
-                id="google-username-input" 
-                class="form-input" 
-                placeholder="Ex: Teseu" 
-                autocomplete="nickname"
-                maxlength="20"
-              />
-            </div>
-
-            <button type="button" id="btn-google-modal-confirm" class="form-button" style="width: 100%;">
-              Confirmar
-            </button>
-          </div>
-        </div>
       </div>
     `;
 
@@ -157,134 +143,126 @@ export class LoginScene extends Phaser.Scene {
     const form = this.domElement.getChildByID("login-form") as HTMLFormElement;
     const emailInput = this.domElement.getChildByID("login-email") as HTMLInputElement;
     const passwordInput = this.domElement.getChildByID("login-password") as HTMLInputElement;
+    const statusAlert = this.domElement.getChildByID("login-status") as HTMLDivElement;
     const errorAlert = this.domElement.getChildByID("login-error") as HTMLDivElement;
     const submitBtn = this.domElement.getChildByID("btn-login-submit") as HTMLButtonElement;
     const googleBtn = this.domElement.getChildByID("btn-login-google") as HTMLButtonElement;
     const registerLink = this.domElement.getChildByID("link-to-register") as HTMLElement;
+    const resendBox = this.domElement.getChildByID("login-resend") as HTMLDivElement;
+    const resendBtn = this.domElement.getChildByID("btn-login-resend") as HTMLButtonElement;
 
-    const usernameModal = this.domElement.getChildByID("google-username-modal") as HTMLDivElement;
-    const modalUsernameInput = this.domElement.getChildByID("google-username-input") as HTMLInputElement;
-    const modalErrorAlert = this.domElement.getChildByID("google-modal-error") as HTMLDivElement;
-    const modalConfirmBtn = this.domElement.getChildByID("btn-google-modal-confirm") as HTMLButtonElement;
+    const setBusy = (busy: boolean): void => {
+      submitBtn.disabled = busy;
+      googleBtn.disabled = busy;
+      emailInput.disabled = busy;
+      passwordInput.disabled = busy;
+    };
 
-    if (form) {
-      form.addEventListener("submit", async (e: Event) => {
-        e.preventDefault();
-        errorAlert.classList.remove("visible");
-        errorAlert.textContent = "";
+    const showError = (message: string): void => {
+      errorAlert.textContent = message;
+      errorAlert.classList.add("visible");
+    };
 
-        const email = emailInput.value;
-        const password = passwordInput.value;
+    const clearError = (): void => {
+      errorAlert.textContent = "";
+      errorAlert.classList.remove("visible");
+      resendBox.style.display = "none";
+    };
 
-        submitBtn.disabled = true;
-        if (googleBtn) googleBtn.disabled = true;
-        submitBtn.textContent = "Autenticando...";
+    form.addEventListener("submit", async (e: Event) => {
+      e.preventDefault();
+      if (submitBtn.disabled) {
+        return;
+      }
+      clearError();
 
-        const response = await authService.login(email, password);
+      const email = emailInput.value;
+      const password = passwordInput.value;
 
-        if (!response.success) {
-          submitBtn.disabled = false;
-          if (googleBtn) googleBtn.disabled = false;
-          submitBtn.textContent = "Entrar";
-          errorAlert.textContent = response.error || "Falha na autenticação.";
-          errorAlert.classList.add("visible");
-          return;
+      setBusy(true);
+      submitBtn.textContent = "Autenticando...";
+
+      const response = await authService.login(email, password);
+
+      if (!this.sys.isActive()) {
+        return;
+      }
+
+      if (!response.success) {
+        setBusy(false);
+        submitBtn.textContent = "Entrar";
+        showError(response.error || "Falha na autenticação.");
+        if (response.code === "ACCOUNT_DISABLED") {
+          resendBox.style.display = "flex";
         }
+        return;
+      }
 
-        this.scene.start("MainMenuScene");
-      });
-    }
+      this.scene.start("MainMenuScene");
+    });
 
-    if (googleBtn) {
-      googleBtn.addEventListener("click", async () => {
-        errorAlert.classList.remove("visible");
-        errorAlert.textContent = "";
+    resendBtn.addEventListener("click", () => {
+      this.scene.start("EmailVerificationScene", { email: emailInput.value.trim() });
+    });
 
-        googleBtn.disabled = true;
-        submitBtn.disabled = true;
-        const originalText = googleBtn.innerHTML;
-        googleBtn.innerHTML = `<span>Conectando...</span>`;
+    googleBtn.addEventListener("click", () => {
+      if (googleBtn.disabled) {
+        return;
+      }
+      clearError();
+      setBusy(true);
+      googleBtn.innerHTML = `<span>Conectando...</span>`;
+      authService.startGoogleLogin();
+    });
 
-        const check = await authService.checkGoogleAccount();
-
-        if (check.isNewUser) {
-          googleBtn.innerHTML = originalText;
-          modalUsernameInput.value = "";
-          modalErrorAlert.classList.remove("visible");
-          modalErrorAlert.textContent = "";
-          usernameModal.classList.add("open");
-          modalUsernameInput.focus();
-          return;
-        }
-
-        const response = await authService.loginWithGoogle();
-
-        if (!response.success) {
-          googleBtn.disabled = false;
-          submitBtn.disabled = false;
-          googleBtn.innerHTML = originalText;
-          errorAlert.textContent = response.error || "Falha ao entrar com Google.";
-          errorAlert.classList.add("visible");
-          return;
-        }
-
-        this.scene.start("MainMenuScene");
-      });
-    }
-
-    if (modalConfirmBtn) {
-      modalConfirmBtn.addEventListener("click", async () => {
-        modalErrorAlert.classList.remove("visible");
-        modalErrorAlert.textContent = "";
-
-        const chosenUsername = modalUsernameInput.value.trim();
-        if (!chosenUsername) {
-          modalErrorAlert.textContent = "Nome de usuário é obrigatório.";
-          modalErrorAlert.classList.add("visible");
-          return;
-        }
-
-        modalConfirmBtn.disabled = true;
-        modalConfirmBtn.textContent = "Criando...";
-
-        const response = await authService.loginWithGoogle(chosenUsername);
-
-        if (!response.success) {
-          modalConfirmBtn.disabled = false;
-          modalConfirmBtn.textContent = "Confirmar";
-          modalErrorAlert.textContent = response.error || "Falha ao definir nome.";
-          modalErrorAlert.classList.add("visible");
-          return;
-        }
-
-        usernameModal.classList.remove("open");
-        this.scene.start("MainMenuScene");
-      });
-    }
-
-    if (modalUsernameInput) {
-      modalUsernameInput.addEventListener("keydown", (e: KeyboardEvent) => {
-        if (e.key === "Enter") {
-          e.preventDefault();
-          modalConfirmBtn.click();
-        }
-      });
-    }
-
-    if (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("modal") === "google") {
-      usernameModal.classList.add("open");
-    }
-
-    if (registerLink) {
-      registerLink.addEventListener("click", () => {
-        this.scene.start("RegisterScene");
-      });
-    }
+    registerLink.addEventListener("click", () => {
+      this.scene.start("RegisterScene");
+    });
 
     this.events.once("shutdown", () => {
       if (this.domElement) {
         this.domElement.destroy();
       }
     });
+
+    if (this.oauthCode) {
+      this.exchangeOAuthCode(this.oauthCode, {
+        setBusy,
+        showError,
+        statusAlert,
+      });
+    }
+  }
+
+  private async exchangeOAuthCode(
+    code: string,
+    ui: {
+      setBusy: (busy: boolean) => void;
+      showError: (message: string) => void;
+      statusAlert: HTMLDivElement;
+    }
+  ): Promise<void> {
+    ui.setBusy(true);
+    ui.statusAlert.textContent = "Entrando com Google...";
+    ui.statusAlert.classList.add("visible");
+
+    const response = await authService.exchangeOAuthCode(code);
+
+    if (!this.sys.isActive()) {
+      return;
+    }
+
+    if (!response.success) {
+      ui.statusAlert.classList.remove("visible");
+      ui.setBusy(false);
+      ui.showError(
+        response.code === "TOKEN_INVALID" || response.code === "TOKEN_EXPIRED"
+          ? "Não foi possível concluir o login com Google. Tente novamente."
+          : response.error || "Falha ao entrar com Google."
+      );
+      return;
+    }
+
+    this.scene.start("MainMenuScene");
   }
 }

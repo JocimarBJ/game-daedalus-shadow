@@ -1,15 +1,19 @@
 import * as Phaser from "phaser";
 import { centerDomOnResize } from "./scene-layout";
+import { levelService, STAGE_COUNT } from "../services/level-service";
 
 interface VictoryData {
   timeElapsed?: number;
   stageId?: number;
+  levelId?: string;
 }
 
 export class VictoryScene extends Phaser.Scene {
   private domElement?: Phaser.GameObjects.DOMElement;
   private timeElapsed = 0;
   private stageId = 1;
+  private levelId?: string;
+  private isActive = false;
 
   constructor() {
     super("VictoryScene");
@@ -18,11 +22,54 @@ export class VictoryScene extends Phaser.Scene {
   public init(data: VictoryData): void {
     this.timeElapsed = data?.timeElapsed || 0;
     this.stageId = data?.stageId || 1;
+    this.levelId = data?.levelId;
   }
 
   public create(): void {
+    this.isActive = true;
+    this.events.once("shutdown", () => {
+      this.isActive = false;
+    });
     this.createAtmosphere();
     this.createVictoryUI();
+    void this.saveProgress();
+  }
+
+  private async saveProgress(): Promise<void> {
+    if (!this.levelId) {
+      return;
+    }
+
+    this.setStatus("Salvando progresso...", false);
+
+    try {
+      const level = await levelService.recordProgress(this.levelId, this.timeElapsed);
+      if (!this.isActive) {
+        return;
+      }
+      this.setStatus("Progresso salvo", false);
+      this.setBestTime(level.bestTimeSeconds);
+    } catch {
+      if (!this.isActive) {
+        return;
+      }
+      this.setStatus("Não foi possível salvar o progresso", true);
+    }
+  }
+
+  private setStatus(text: string, isError: boolean): void {
+    const element = this.domElement?.node.querySelector("#victory-status");
+    if (element) {
+      element.textContent = text;
+      element.classList.toggle("error", isError);
+    }
+  }
+
+  private setBestTime(bestTimeSeconds: number | null): void {
+    const element = this.domElement?.node.querySelector("#victory-best");
+    if (element && bestTimeSeconds !== null) {
+      element.textContent = this.formatTime(bestTimeSeconds);
+    }
   }
 
   private createAtmosphere(): void {
@@ -76,6 +123,16 @@ export class VictoryScene extends Phaser.Scene {
     const centerX = this.cameras.main.width / 2;
     const centerY = this.cameras.main.height / 2;
     const formattedTime = this.formatTime(this.timeElapsed);
+    const nextButtonHtml =
+      this.stageId < STAGE_COUNT
+        ? `
+          <button id="btn-victory-next" class="menu-button primary">
+            <span class="btn-bullet">&#9671;</span>
+            <span class="btn-text">Próxima Fase</span>
+            <span class="btn-bullet">&#9671;</span>
+          </button>
+        `
+        : "";
 
     const victoryHtml = `
       <div class="auth-wrapper victory-card">
@@ -101,17 +158,19 @@ export class VictoryScene extends Phaser.Scene {
             <span class="stat-val stat-highlight">${formattedTime}</span>
           </div>
           <div class="stat-item">
+            <span class="stat-label">Melhor Tempo</span>
+            <span id="victory-best" class="stat-val">--:--</span>
+          </div>
+          <div class="stat-item">
             <span class="stat-label">Destino</span>
             <span class="stat-val" style="color: #70e000;">Sobrevivente</span>
           </div>
         </div>
 
+        <div id="victory-status" class="victory-status"></div>
+
         <div class="menu-actions" style="width: 100%; margin: 22px 0 10px 0;">
-          <button id="btn-victory-next" class="menu-button primary">
-            <span class="btn-bullet">&#9671;</span>
-            <span class="btn-text">Próxima Fase</span>
-            <span class="btn-bullet">&#9671;</span>
-          </button>
+          ${nextButtonHtml}
 
           <button id="btn-victory-replay" class="menu-button">
             <span class="btn-bullet">&#9671;</span>
