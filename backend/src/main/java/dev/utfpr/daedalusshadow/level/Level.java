@@ -34,7 +34,7 @@ public class Level {
     @Column(nullable = false)
     private Integer levelNumber;
 
-    @Column(nullable = false, unique = true)
+    @Column(nullable = false)
     private String seed;
 
     @Column(nullable = false)
@@ -43,6 +43,11 @@ public class Level {
     @Column(nullable = false)
     private Integer width;
 
+    @Column(nullable = false)
+    private boolean completed = false;
+
+    private Integer bestTimeSeconds;
+    private Instant completedAt;
 
     @Column(nullable = false)
     private Instant createdAt;
